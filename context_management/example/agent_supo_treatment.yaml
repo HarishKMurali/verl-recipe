@@ -1,0 +1,7 @@
+# SUPO TREATMENT: summarize-and-reset ON. Working window L=1024 response tokens; up to 8
+# compressions -> effective budget ~9x the window within one rollout.
+- name: tool_threshold_summarizer_agent
+  _target_: recipe.context_management.agent_loop_with_context_management.ToolThresholdSummarizerAgentLoop
+  summarize_threshold_tokens: 1024
+  max_summarizations: 8
+  mask_overlong: true

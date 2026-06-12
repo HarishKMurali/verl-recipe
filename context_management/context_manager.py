@@ -184,6 +184,21 @@ class SlidingWindowContextManager(ContextManager):
         return self.tokenizer.encode(compressed_text, add_special_tokens=False), removed_num_obs
 
 
+DEFAULT_SUMMARIZE_INSTRUCTION = (
+    "The interaction history is now too long. Please summarize the interaction history.\n"
+    "- Remember to keep the important information so that you can continue solving the problem.\n"
+    "- Do not solve the problem yet. Now generate the summary, and put it inside <summary></summary> tags."
+)
+
+# After compression the summary is re-injected as a USER context turn (zero-loss in both rollout and
+# SFT) using this template. If you teach summarization via SFT, keep the SFT data template
+# byte-identical to this one. {summary} is replaced with the full <summary>...</summary> block.
+SUMMARY_CONTEXT_TEMPLATE = (
+    "Here is a summary of your progress so far:\n{summary}\n\n"
+    "Continue solving the problem from this summary and provide the final solution as a Python code block."
+)
+
+
 class SummarizerContextManager(ContextManager):
     """Model-based summarization compressor, following the structure of Figure 1 in
     paper: https://arxiv.org/pdf/2510.06727
@@ -279,6 +294,63 @@ class SummarizerContextManager(ContextManager):
             trajectory_ids=compressed_trajectory_ids,
             response_mask=response_mask,
             response_logprobs=response_logprobs,
+            multi_modal_data=dict(state.multi_modal_data),
+            routed_experts=None,
+            reward_score=state.reward_score,
+            num_turns=state.num_turns,
+            metrics=state.metrics.model_copy(deep=True),
+            extra_fields=dict(state.extra_fields),
+        )
+
+
+class ThresholdSummarizerContextManager(SummarizerContextManager):
+    """Same summary extraction as SummarizerContextManager, but after compression the summary is
+    re-injected as a USER context turn (response_mask=0) instead of an assistant turn.
+
+    Rationale: multi-turn SFT datasets put loss on every assistant turn, so an assistant-role
+    summary in SFT "continue" episodes trains the model to emit summaries unprompted (an
+    over-triggering failure mode). A user-role summary is naturally zero-loss in SFT and matches
+    what this manager produces at rollout time. Used by the threshold-triggered (SUPO-style) agent
+    loops, where compression is driven by the loop's length check rather than _should_compress.
+    """
+
+    async def _compress_impl(self, state: ContextState) -> ContextState:
+        response_length = len(state.response_mask)
+        prompt_ids = state.trajectory_ids[:-response_length]
+        response_ids = state.trajectory_ids[-response_length:]
+        generated_response_ids = [
+            token_id for token_id, token_mask in zip(response_ids, state.response_mask, strict=False) if token_mask == 1
+        ]
+        response_text = self.tokenizer.decode(generated_response_ids, skip_special_tokens=False)
+
+        summary_match = None
+        # Use the last summarization
+        for match in self.summary_pattern.finditer(response_text):
+            summary_match = match
+        if summary_match is None:
+            raise ValueError("ThresholdSummarizerContextManager expected a <summary> block but found none.")
+
+        compressed_messages = []
+        for message in state.messages:
+            if message.get("role") in {"assistant", "tool"}:
+                break
+            compressed_messages.append(dict(message))
+        context_turn = SUMMARY_CONTEXT_TEMPLATE.format(summary=summary_match.group(0))
+        compressed_messages.append({"role": "user", "content": context_turn})
+
+        tokenized = apply_chat_template(
+            self.tokenizer,
+            [{"role": "user", "content": context_turn}],
+            add_generation_prompt=True,
+            tokenize=True,
+            **self.apply_chat_template_kwargs,
+        )
+        summary_ids = normalize_token_ids(tokenized)[self.system_prompt_length :]
+        return ContextState(
+            messages=compressed_messages,
+            trajectory_ids=prompt_ids + summary_ids,
+            response_mask=[0] * len(summary_ids),
+            response_logprobs=[0.0] * len(summary_ids) if state.response_logprobs else [],
             multi_modal_data=dict(state.multi_modal_data),
             routed_experts=None,
             reward_score=state.reward_score,

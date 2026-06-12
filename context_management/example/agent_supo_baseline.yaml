@@ -1,0 +1,7 @@
+# SUPO BASELINE: identical L=1024 window, summarization OFF (max_summarizations=0). When the window
+# fills it must stop (overlong, masked) -> hard-truncates on tasks needing more than one window.
+- name: tool_threshold_summarizer_agent
+  _target_: recipe.context_management.agent_loop_with_context_management.ToolThresholdSummarizerAgentLoop
+  summarize_threshold_tokens: 1024
+  max_summarizations: 0
+  mask_overlong: true

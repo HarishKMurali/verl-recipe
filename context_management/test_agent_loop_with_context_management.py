@@ -22,6 +22,7 @@ from omegaconf import OmegaConf
 from recipe.context_management.agent_loop_with_context_management import (
     SummarizerAgentLoop,
     ToolSlidingWindowAgentLoop,
+    ToolThresholdSummarizerAgentLoop,
 )
 from recipe.context_management.context_manager import ContextState
 
@@ -34,6 +35,8 @@ from verl.workers.rollout.replica import TokenOutput
 
 class _FakeTokenizer:
     """Char-level tokenizer mock for deterministic unit tests."""
+
+    eos_token_id: Optional[int] = None  # threshold loops read this; None exercises the no-EOS paths
 
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         del add_special_tokens
@@ -526,3 +529,90 @@ async def test_tool_sliding_window_agent_loop_rejects_multimodal_tool_response()
 
     assert tool.executed_with == [{"value": "image"}]
     assert tool.released == ["instance-1"]
+
+
+def _build_threshold_tool_loop(
+    *,
+    responses: list[str],
+    summarize_threshold_tokens: int,
+    max_summarizations: int,
+    response_length: int = 4096,
+) -> tuple[ToolThresholdSummarizerAgentLoop, _FakeTokenizer]:
+    """Build a ToolThresholdSummarizerAgentLoop with deterministic fake dependencies."""
+
+    config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "rollout": {
+                    "prompt_length": 512,
+                    "response_length": response_length,
+                    "multi_turn": {
+                        "format": "hermes",
+                        "tool_config_path": None,
+                        "interaction_config_path": None,
+                        "max_parallel_calls": 1,
+                        "max_assistant_turns": None,
+                        "max_user_turns": None,
+                        "max_tool_response_length": 256,
+                        "tool_response_truncate_side": "middle",
+                    },
+                },
+                "model": {},
+            },
+            "data": {"apply_chat_template_kwargs": {}},
+        }
+    )
+    tokenizer = _FakeTokenizer()
+    loop = ToolThresholdSummarizerAgentLoop(
+        trainer_config=DictConfigWrap(config),
+        server_manager=_QueuedServerManager(tokenizer, responses),
+        tokenizer=tokenizer,
+        processor=None,
+        dataset_cls=RLHFDataset,
+        data_config=DictConfigWrap(config.data),
+        summarize_threshold_tokens=summarize_threshold_tokens,
+        max_summarizations=max_summarizations,
+    )
+    return loop, tokenizer
+
+
+@pytest.mark.asyncio
+async def test_tool_threshold_loop_summarizes_when_window_fills_and_continues():
+    # Window (256) fills mid-answer -> the loop injects v_sum, the model summarizes, context resets
+    # to (prompt + user-role summary turn), and the model finishes in the fresh window.
+    threshold = 256
+    summary_text = "<summary>S</summary>"
+    responses = ["x" * threshold, summary_text, "done"]
+    loop, tokenizer = _build_threshold_tool_loop(
+        responses=responses, summarize_threshold_tokens=threshold, max_summarizations=8
+    )
+
+    outputs = await loop.run({}, raw_prompt=[{"role": "user", "content": "hi"}], tools_kwargs={})
+
+    assert len(outputs) == 2  # [segment ending with the summary, final-answer segment]
+    assert all(output.extra_fields["supo_compressions"] == 1 for output in outputs)
+    assert all(not output.extra_fields["supo_overlong_masked"] for output in outputs)
+    # Final segment is a real (unmasked) answer generated from the reset context.
+    assert any(mask == 1 for mask in outputs[-1].response_mask)
+    # The generation after the reset was prompted with the re-injected user-role summary turn.
+    reset_prompt_text = tokenizer.decode(loop.server_manager.calls[-1]["prompt_ids"])
+    assert "Here is a summary of your progress so far:" in reset_prompt_text
+    assert summary_text in reset_prompt_text
+
+
+@pytest.mark.asyncio
+async def test_tool_threshold_loop_baseline_masks_overlong_when_summarization_disabled():
+    # max_summarizations=0 turns the loop into the hard-truncation baseline: when the window fills
+    # without a final answer, the rollout ends overlong and its final segment is fully masked.
+    threshold = 64
+    loop, _ = _build_threshold_tool_loop(
+        responses=["x" * threshold], summarize_threshold_tokens=threshold, max_summarizations=0
+    )
+
+    outputs = await loop.run({}, raw_prompt=[{"role": "user", "content": "hi"}], tools_kwargs={})
+
+    assert len(outputs) == 1
+    final = outputs[0]
+    assert final.extra_fields["supo_overlong_masked"] is True
+    assert final.extra_fields["supo_compressions"] == 0
+    assert all(mask == 0 for mask in final.response_mask)

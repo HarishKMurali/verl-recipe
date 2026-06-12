@@ -16,9 +16,11 @@ from typing import Any
 
 import pytest
 from recipe.context_management.context_manager import (
+    SUMMARY_CONTEXT_TEMPLATE,
     ContextState,
     SlidingWindowContextManager,
     SummarizerContextManager,
+    ThresholdSummarizerContextManager,
 )
 
 from verl.utils.chat_template import initialize_system_prompt
@@ -324,6 +326,67 @@ async def test_summarizer_compress_keeps_original_prompt_and_last_summary():
 async def test_summarizer_compress_raises_when_summary_is_missing():
     # Response has no <summary> block; calling _compress_impl directly should raise ValueError.
     manager = SummarizerContextManager(tokenizer=_FakeTokenizer())
+    state = _build_state(
+        prompt_text="PROMPT",
+        response_text="plain response without summary",
+        messages=[
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "prompt"},
+        ],
+    )
+
+    with pytest.raises(ValueError, match="expected a <summary> block"):
+        await manager._compress_impl(state)
+
+
+def _build_expected_user_context_suffix_ids(tokenizer: _FakeTokenizer, context_turn: str) -> list[int]:
+    """Token ids ThresholdSummarizerContextManager appends: a USER context turn + generation prompt,
+    with the system-prompt prefix stripped."""
+    system_prompt_ids = initialize_system_prompt(tokenizer)
+    context_ids = tokenizer.apply_chat_template(
+        [{"role": "user", "content": context_turn}],
+        add_generation_prompt=True,
+        tokenize=True,
+    )
+    return context_ids[len(system_prompt_ids) :]
+
+
+@pytest.mark.asyncio
+async def test_threshold_summarizer_compress_reinjects_summary_as_user_turn():
+    # Unlike SummarizerContextManager (assistant-role summary), the threshold manager re-injects the
+    # summary as a USER context turn so it stays zero-loss in SFT/rollout. Verify role, template,
+    # preserved prompt prefix, and all-zero response_mask.
+    tokenizer = _FakeTokenizer()
+    summary_text = "<summary>key progress</summary>"
+    response_text = "thinking..." + summary_text
+    prompt_messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "prompt"},
+    ]
+    manager = ThresholdSummarizerContextManager(tokenizer=tokenizer)
+    state = _build_state(
+        prompt_text=tokenizer.apply_chat_template(prompt_messages, tokenize=False),
+        response_text=response_text,
+        messages=[*prompt_messages, {"role": "assistant", "content": response_text}],
+    )
+
+    compressed_state = await manager._compress_impl(state)
+    context_turn = SUMMARY_CONTEXT_TEMPLATE.format(summary=summary_text)
+    expected_suffix_ids = _build_expected_user_context_suffix_ids(tokenizer, context_turn)
+
+    assert compressed_state.messages == [*prompt_messages, {"role": "user", "content": context_turn}]
+    prompt_length = len(state.trajectory_ids) - len(state.response_mask)
+    assert compressed_state.trajectory_ids[:prompt_length] == state.trajectory_ids[:prompt_length]
+    assert compressed_state.trajectory_ids[-len(expected_suffix_ids) :] == expected_suffix_ids
+    assert compressed_state.response_mask == [0] * len(expected_suffix_ids)
+    assert compressed_state.routed_experts is None
+
+
+@pytest.mark.asyncio
+async def test_threshold_summarizer_compress_raises_when_summary_is_missing():
+    # The threshold loop calls _compress_impl unconditionally after injecting v_sum; if the model
+    # produced no <summary>, the manager must raise so the loop can end the rollout gracefully.
+    manager = ThresholdSummarizerContextManager(tokenizer=_FakeTokenizer())
     state = _build_state(
         prompt_text="PROMPT",
         response_text="plain response without summary",

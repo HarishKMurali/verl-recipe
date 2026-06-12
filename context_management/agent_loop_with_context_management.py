@@ -21,10 +21,12 @@ from typing import Any, Optional
 from uuid import uuid4
 
 from recipe.context_management.context_manager import (
+    DEFAULT_SUMMARIZE_INSTRUCTION,
     ContextManager,
     ContextState,
     SlidingWindowContextManager,
     SummarizerContextManager,
+    ThresholdSummarizerContextManager,
 )
 
 from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopMetrics, AgentLoopOutput, register
@@ -32,7 +34,9 @@ from verl.experimental.agent_loop.tool_parser import ToolParser
 from verl.experimental.agent_loop.utils import build_gpt_oss_tool_response_text
 from verl.tools.schemas import ToolResponse
 from verl.tools.tool_registry import initialize_tools_from_config
+from verl.utils.chat_template import apply_chat_template, initialize_system_prompt
 from verl.utils.profiler import simple_timer
+from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.rollout.replica import TokenOutput
 
 logger = logging.getLogger(__name__)
@@ -481,3 +485,360 @@ class ToolSlidingWindowAgentLoop(AgentLoopWithContextManagement):
             content = message.get("content", "")
             if not isinstance(content, str):
                 raise ValueError("ToolSlidingWindowAgentLoop only supports string message content.")
+
+
+@register("threshold_summarizer_agent")
+class ThresholdSummarizerAgentLoop(AgentLoopWithContextManagement):
+    """Threshold-triggered summarization agent (SUPO, arXiv:2510.06727, Algorithm 2). No tools.
+
+    Unlike ``naive_summarizer_agent`` (which compresses only when the model spontaneously emits a
+    ``<summary>`` tag), this loop watches the *context length*: whenever the accumulated trajectory
+    reaches ``summarize_threshold_tokens`` (the working context L) without the model having
+    finished, it injects a fixed summarization instruction (v_sum), lets the model produce a
+    ``<summary>``, then resets the context to ``(initial prompt + summary)`` and continues. Each
+    segment between resets becomes one AgentLoopOutput, mirroring SUPO's I+1 complete trajectories.
+
+    Parameters:
+      summarize_threshold_tokens (L): trigger compression when the trajectory reaches this length.
+      per_turn_max_tokens (L_A): cap each generation so a turn can "run out" and trip the threshold.
+      max_summarizations (S): hard cap on compressions per rollout.
+      max_steps (H): hard cap on generation turns per rollout.
+      mask_overlong: zero the final segment's response_mask when the rollout never finished, so
+        unfinished rollouts contribute no policy gradient (SUPO's overlong trajectory masking).
+    """
+
+    def __init__(
+        self,
+        *args,
+        summarize_threshold_tokens: int = 8192,
+        per_turn_max_tokens: int = 4096,
+        max_summarizations: int = 4,
+        max_steps: int = 16,
+        summarize_instruction: str = DEFAULT_SUMMARIZE_INSTRUCTION,
+        mask_overlong: bool = True,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        if summarize_threshold_tokens <= 0 or per_turn_max_tokens <= 0:
+            raise ValueError("summarize_threshold_tokens and per_turn_max_tokens must be positive.")
+        self.summarize_threshold_tokens = summarize_threshold_tokens
+        self.per_turn_max_tokens = per_turn_max_tokens
+        self.max_summarizations = max_summarizations
+        self.max_steps = max_steps
+        self.summarize_instruction = summarize_instruction
+        self.mask_overlong = mask_overlong
+        self.context_manager = ThresholdSummarizerContextManager(
+            tokenizer=self.tokenizer,
+            apply_chat_template_kwargs=self.apply_chat_template_kwargs,
+        )
+        self._system_prompt_length = len(initialize_system_prompt(self.tokenizer, **self.apply_chat_template_kwargs))
+
+    def _inject_summarize_instruction(self, state: ContextState) -> ContextState:
+        """Append v_sum as a user turn + assistant generation prompt with response_mask=0 (the
+        injected instruction is context, not a model action). Mirrors the token surgery in
+        SummarizerContextManager._compress_impl."""
+        tokenized = apply_chat_template(
+            self.tokenizer,
+            [{"role": "user", "content": self.summarize_instruction}],
+            add_generation_prompt=True,
+            tokenize=True,
+            **self.apply_chat_template_kwargs,
+        )
+        inject_ids = normalize_token_ids(tokenized)[self._system_prompt_length :]
+        # Close the (possibly truncated) previous assistant turn with EOS so the user turn is well-formed.
+        eos = self.tokenizer.eos_token_id
+        if state.trajectory_ids and eos is not None and state.trajectory_ids[-1] != eos:
+            inject_ids = [eos] + inject_ids
+
+        messages = [dict(message) for message in state.messages]
+        messages.append({"role": "user", "content": self.summarize_instruction})
+        return ContextState(
+            messages=messages,
+            trajectory_ids=list(state.trajectory_ids) + inject_ids,
+            response_mask=list(state.response_mask) + [0] * len(inject_ids),
+            response_logprobs=(list(state.response_logprobs) + [0.0] * len(inject_ids))
+            if state.response_logprobs
+            else [],
+            multi_modal_data=dict(state.multi_modal_data),
+            routed_experts=state.routed_experts,
+            reward_score=state.reward_score,
+            num_turns=state.num_turns,
+            metrics=state.metrics,
+            extra_fields=dict(state.extra_fields),
+        )
+
+    async def run(self, sampling_params: dict[str, Any], **kwargs) -> list[AgentLoopOutput]:
+        messages = list(kwargs["raw_prompt"])
+        multi_modal_data = await self.process_vision_info(messages)
+        images = multi_modal_data.get("images")
+        videos = multi_modal_data.get("videos")
+        prompt_ids = await self.apply_chat_template(messages, images=images, videos=videos)
+
+        state = ContextState(
+            messages=messages,
+            trajectory_ids=prompt_ids,
+            multi_modal_data=multi_modal_data,
+            num_turns=sum(1 for message in messages if message.get("role") != "system"),
+            metrics=AgentLoopMetrics(),
+        )
+
+        # Per-turn generation cap so a single turn can "run out" and trip the length threshold.
+        turn_params = dict(sampling_params)
+        turn_params["max_tokens"] = self.per_turn_max_tokens
+
+        outputs: list[AgentLoopOutput] = []
+        request_id = uuid4().hex
+        summarization_count = 0
+        rollout_finished = False  # True only when the model emits a final answer (EOS)
+
+        for _ in range(self.max_steps):
+            remaining = self.response_length - len(state.response_mask)
+            if remaining <= 0:
+                outputs.append(self._build_output_from_state(state))
+                break
+
+            pre_mask_len = len(state.response_mask)
+            state, gen_token_ids = await self._generate_next_state(
+                state=state,
+                request_id=request_id,
+                sampling_params=turn_params,
+                image_data=images,
+                video_data=videos,
+                accumulate_metrics=False,
+                preserve_extra_fields=False,
+                preserve_routed_experts=False,
+            )
+            generated = len(state.response_mask) - pre_mask_len
+            effective_cap = min(self.per_turn_max_tokens, remaining)
+            eos = self.tokenizer.eos_token_id
+            # Stopped before the cap (natural EOS/stop), or the chunk ends in EOS exactly at the cap.
+            finished = generated < effective_cap or (bool(gen_token_ids) and gen_token_ids[-1] == eos)
+
+            if finished:
+                rollout_finished = True
+                outputs.append(self._build_output_from_state(state))
+                break
+
+            if len(state.trajectory_ids) < self.summarize_threshold_tokens:
+                continue  # still under budget and not done -> keep generating this trajectory
+
+            # Over threshold and not finished -> summarize, unless we've hit the compression cap.
+            if summarization_count >= self.max_summarizations:
+                outputs.append(self._build_output_from_state(state))  # overlong; masked below
+                break
+
+            state = self._inject_summarize_instruction(state)
+            state, _ = await self._generate_next_state(
+                state=state,
+                request_id=request_id,
+                sampling_params=turn_params,
+                image_data=images,
+                video_data=videos,
+                accumulate_metrics=False,
+                preserve_extra_fields=False,
+                preserve_routed_experts=False,
+            )
+            outputs.append(self._build_output_from_state(state))  # segment ends with the summary
+            try:
+                state = await self.context_manager._compress_impl(state)  # reset to (prompt + summary)
+            except ValueError:
+                logger.warning("threshold_summarizer: model did not emit <summary>; ending rollout.")
+                break
+            summarization_count += 1
+
+        if not outputs:
+            outputs.append(self._build_output_from_state(state))
+
+        # SUPO overlong trajectory masking: if the rollout never produced a final answer, zero the
+        # final segment's response_mask so it contributes no policy/KL loss (training it would push
+        # the policy away from summarizing). The reward path is unaffected (it reads response_ids).
+        final = outputs[-1]
+        overlong_masked = self.mask_overlong and not rollout_finished
+        if overlong_masked:
+            final.response_mask = [0] * len(final.response_mask)
+        # Every segment is its own training row under the TQ trainer (main_ppo_sync), so each row
+        # must carry these non-tensor columns or batch assembly hits a missing-column mismatch.
+        # Only the final segment can be overlong-masked; supo_compressions is a rollout-level count.
+        for output in outputs:
+            output.extra_fields["supo_overlong_masked"] = overlong_masked and (output is final)
+            output.extra_fields["supo_compressions"] = summarization_count
+
+        return outputs
+
+
+@register("tool_threshold_summarizer_agent")
+class ToolThresholdSummarizerAgentLoop(ToolSlidingWindowAgentLoop):
+    """Tool-calling agent loop with SUPO-style threshold-triggered summarization.
+
+    Inherits the tool machinery from ToolSlidingWindowAgentLoop but replaces its sliding-window
+    compression with summarize-and-reset: when the working window fills, it injects v_sum, lets the
+    model summarize the tool-call history, resets the context to ``(prompt + summary)``, and keeps
+    solving. This lets the agent work over an *effective* context far larger than the working
+    window -- the setting where summarization beats a plain tool agent capped at the same window.
+
+    The working window ``summarize_threshold_tokens`` (L) is RESPONSE-based (prompt excluded) and
+    counts everything appended since the last reset (generated tokens AND tool observations). Each
+    generation is capped at the window remainder, so a single long answer cannot blow past L; it
+    runs out, the window fills, and the model must summarize to continue. A no-summarization
+    baseline (``max_summarizations=0``) is therefore capped at exactly the same per-window budget,
+    which keeps treatment/baseline comparisons free of response-length confounds.
+    """
+
+    def __init__(
+        self,
+        *args,
+        summarize_threshold_tokens: int = 8192,
+        max_summarizations: int = 8,
+        summarize_instruction: str = DEFAULT_SUMMARIZE_INSTRUCTION,
+        mask_overlong: bool = True,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)  # tool parser/schemas/instances from ToolSlidingWindowAgentLoop
+        if summarize_threshold_tokens <= 0:
+            raise ValueError("summarize_threshold_tokens must be positive.")
+        self.summarize_threshold_tokens = summarize_threshold_tokens
+        self.max_summarizations = max_summarizations
+        self.summarize_instruction = summarize_instruction
+        self.mask_overlong = mask_overlong
+        # Swap the sliding-window compressor for the summarize-and-reset context manager.
+        self.context_manager = ThresholdSummarizerContextManager(
+            tokenizer=self.tokenizer,
+            apply_chat_template_kwargs=self.apply_chat_template_kwargs,
+        )
+        self._system_prompt_length = len(initialize_system_prompt(self.tokenizer, **self.apply_chat_template_kwargs))
+
+    def _inject_summarize_instruction(self, state: ContextState) -> ContextState:
+        """Append v_sum (user turn) + assistant generation prompt as context (response_mask=0).
+        Kept local to avoid multiple inheritance with ThresholdSummarizerAgentLoop."""
+        tokenized = apply_chat_template(
+            self.tokenizer,
+            [{"role": "user", "content": self.summarize_instruction}],
+            add_generation_prompt=True,
+            tokenize=True,
+            **self.apply_chat_template_kwargs,
+        )
+        inject_ids = normalize_token_ids(tokenized)[self._system_prompt_length :]
+        eos = self.tokenizer.eos_token_id
+        if state.trajectory_ids and eos is not None and state.trajectory_ids[-1] != eos:
+            inject_ids = [eos] + inject_ids
+        messages = [dict(message) for message in state.messages]
+        messages.append({"role": "user", "content": self.summarize_instruction})
+        return ContextState(
+            messages=messages,
+            trajectory_ids=list(state.trajectory_ids) + inject_ids,
+            response_mask=list(state.response_mask) + [0] * len(inject_ids),
+            response_logprobs=(list(state.response_logprobs) + [0.0] * len(inject_ids))
+            if state.response_logprobs
+            else [],
+            multi_modal_data=dict(state.multi_modal_data),
+            routed_experts=state.routed_experts,
+            reward_score=state.reward_score,
+            num_turns=state.num_turns,
+            metrics=state.metrics,
+            extra_fields=dict(state.extra_fields),
+        )
+
+    async def run(self, sampling_params: dict[str, Any], **kwargs) -> list[AgentLoopOutput]:
+        messages = [dict(message) for message in list(kwargs["raw_prompt"])]
+        self._validate_text_messages(messages)
+        multi_modal_data = await self.process_vision_info(messages)
+        if multi_modal_data and (multi_modal_data.get("images") or multi_modal_data.get("videos")):
+            raise ValueError("ToolThresholdSummarizerAgentLoop only supports text prompts.")
+
+        prompt_ids = await self.apply_chat_template(messages, tools=self.tool_schemas)
+        state = ContextState(
+            messages=messages,
+            trajectory_ids=prompt_ids,
+            num_turns=sum(1 for message in messages if message.get("role") != "system"),
+            metrics=AgentLoopMetrics(),
+        )
+
+        outputs: list[AgentLoopOutput] = []
+        request_id = uuid4().hex
+        summarization_count = 0
+        assistant_turns = 0
+        tool_turns = 0
+        # Response budget across ALL segments: response_mask resets at each compression, so the
+        # per-state length cannot enforce the overall budget.
+        total_appended_tokens = 0
+        rollout_finished = False  # True only when the model emits a final answer (no tool call)
+        eos = self.tokenizer.eos_token_id
+
+        while True:
+            # Working window L is RESPONSE-based (prompt excluded): a trajectory-based L below the
+            # max prompt length would force summarize-on-turn-1 for long prompts. The window counts
+            # everything appended since the last reset (generated tokens AND tool observations).
+            remaining = self.summarize_threshold_tokens - len(state.response_mask)
+            if remaining <= 0:
+                if summarization_count >= self.max_summarizations:
+                    outputs.append(self._build_output_from_state(state))  # overlong; masked below
+                    break
+                state = self._inject_summarize_instruction(state)
+                summary_params = dict(sampling_params)
+                summary_params["max_tokens"] = 512
+                pre_len = len(state.response_mask)
+                state, _ = await self._generate_next_state(
+                    state=state, request_id=request_id, sampling_params=summary_params
+                )
+                total_appended_tokens += len(state.response_mask) - pre_len
+                outputs.append(self._build_output_from_state(state))  # segment ends with the summary
+                try:
+                    state = await self.context_manager._compress_impl(state)  # reset to (prompt + summary)
+                except ValueError:
+                    logger.warning("tool_threshold_summarizer: model did not emit <summary>; ending rollout.")
+                    break
+                summarization_count += 1
+                continue
+
+            # Cap each generation at the window remainder so one long answer cannot blow past L --
+            # it runs out, the window fills, and the model must summarize to continue.
+            turn_params = dict(sampling_params)
+            turn_params["max_tokens"] = remaining
+            pre_len = len(state.response_mask)
+            state, assistant_response_ids = await self._generate_next_state(
+                state=state, request_id=request_id, sampling_params=turn_params
+            )
+            generated = len(state.response_mask) - pre_len
+            total_appended_tokens += generated
+            assistant_turns += 1
+            # Natural stop (EOS / stop before the cap) vs ran out of window mid-answer.
+            stopped_naturally = generated < remaining or (
+                bool(assistant_response_ids) and assistant_response_ids[-1] == eos
+            )
+
+            if (
+                self._should_terminate_after_generation(state, assistant_turns, tool_turns)
+                or total_appended_tokens >= self.response_length
+            ):
+                outputs.append(self._build_output_from_state(state))  # hit turn/length budget
+                break
+
+            _, tool_calls = await self.tool_parser.extract_tool_calls(assistant_response_ids, self.tool_parser_schemas)
+            if not tool_calls:
+                if stopped_naturally:
+                    rollout_finished = True
+                    outputs.append(self._build_output_from_state(state))  # final answer
+                    break
+                continue  # ran out of window mid-answer -> summarize at loop top and keep going
+
+            pre_len = len(state.response_mask)
+            state, _ = await self._append_tool_responses(
+                state=state, tool_calls=tool_calls, tools_kwargs=kwargs.get("tools_kwargs", {})
+            )
+            total_appended_tokens += len(state.response_mask) - pre_len
+            tool_turns += 1
+
+        if not outputs:
+            outputs.append(self._build_output_from_state(state))
+
+        # SUPO overlong trajectory masking: don't penalize rollouts that ran out of budget.
+        final = outputs[-1]
+        overlong_masked = self.mask_overlong and not rollout_finished
+        if overlong_masked:
+            final.response_mask = [0] * len(final.response_mask)
+        # Every segment is its own training row under the TQ trainer (main_ppo_sync): set these
+        # columns on all of them so batch assembly doesn't hit a missing-column mismatch.
+        for output in outputs:
+            output.extra_fields["supo_overlong_masked"] = overlong_masked and (output is final)
+            output.extra_fields["supo_compressions"] = summarization_count
+        return outputs

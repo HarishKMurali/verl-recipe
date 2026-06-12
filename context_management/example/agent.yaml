@@ -14,3 +14,22 @@
   # Max number of sliding-window compressions per rollout (turn limits come from
   # actor_rollout_ref.rollout.multi_turn.*).
   max_context_compressions: 4
+
+- name: threshold_summarizer_agent
+  _target_: recipe.context_management.agent_loop_with_context_management.ThresholdSummarizerAgentLoop
+  # SUPO (arXiv:2510.06727): summarize-and-reset when the trajectory reaches L tokens. No tools.
+  summarize_threshold_tokens: 8192   # working context L (trajectory tokens, prompt included)
+  per_turn_max_tokens: 4096          # cap each generation so a turn can run out and trip L
+  max_summarizations: 4              # S: compressions per rollout
+  max_steps: 16                      # H: generation turns per rollout
+  mask_overlong: true                # SUPO overlong trajectory masking
+
+- name: tool_threshold_summarizer_agent
+  _target_: recipe.context_management.agent_loop_with_context_management.ToolThresholdSummarizerAgentLoop
+  # SUPO summarize-and-reset for TOOL-CALLING agents. The working window here is RESPONSE-based
+  # (tokens appended since the last reset, generated + tool observations; prompt excluded) and each
+  # generation is capped at the window remainder. Set max_summarizations: 0 for a hard-truncation
+  # baseline with the identical per-window budget (a confound-free A/B for summarization).
+  summarize_threshold_tokens: 1024
+  max_summarizations: 8
+  mask_overlong: true
